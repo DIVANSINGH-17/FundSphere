@@ -1,0 +1,59 @@
+/**
+ * This file contains the GrantRequest class.
+ * This adds business logic, data transfer object, or configurations.
+ */
+package org.pramod.corebackend.dto;
+
+import lombok.*;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.List;
+
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class GrantRequest {
+
+    private String grantTitle;
+    private String fundingAgency;
+    private String programName;
+    private String description;
+    private String grantUrl;
+    private LocalDateTime applicationDeadline;
+
+    /** FIXED (has a date), ROLLING (accepted year-round), CALL_BASED (opens via periodic calls) or UNKNOWN. */
+    private String deadlineType;
+    private LocalDateTime openingDate;
+    private LocalDateTime loiDeadline;
+    private LocalDateTime decisionDate;
+    private LocalDateTime projectStartDate;
+    private BigDecimal fundingAmountMin;
+    private BigDecimal fundingAmountMax;
+    private String fundingCurrency;
+    private String eligibleCountries;
+    private String eligibleApplicants;
+    private String institutionType;
+    private String field;
+    private String applicationLink;
+    private String checksum;
+    private List<String> tags;
+
+    private String objectives;
+    private String fundingScope;
+    private String eligibilityCriteria;
+    private String selectionCriteria;
+    private String grantDuration;
+    private String researchThemes;
+
+    // Structured eligibility constraints (from the scraper).
+    private Boolean requiresPhd;
+    private Integer minExperienceYears;
+    private String citizenshipRequired;
+
+    // Funding mechanism + career-stage targeting (from the scraper).
+    private String grantType;
+    private String targetCareerStages;
+}
