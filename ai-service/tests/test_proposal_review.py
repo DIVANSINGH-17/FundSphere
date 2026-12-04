@@ -93,3 +93,81 @@ class DocumentTests(unittest.TestCase):
         self.assertNotIn("budget", doc.canonical_sections())
         self.assertNotIn("work_plan", doc.canonical_sections())
         self.assertEqual(doc.sections_for("abstract")[0].words, 277)
+
+
+class RuleTests(unittest.TestCase):
+    def test_strong_proposal_passes_every_code_rule(self):
+        doc, _ = read_document(sample("P1-strong-complete.pdf"))
+        results = check_code_rules(G1, doc, P1_FACTS)
+        self.assertEqual({r.verdict for r in results}, {"pass"}, [r for r in results if r.verdict != "pass"])
+
+    def test_inconsistent_budget_breaks_the_right_rules(self):
+        doc, _ = read_document(sample("P4-inconsistent-budget.pdf"))
+        v = verdicts(check_code_rules(G1, doc, P4_FACTS))
+        for failed in ["R5", "R6", "R7", "R8", "R9"]:
+            self.assertEqual(v[failed], "fail", failed)
+        self.assertEqual(v["R10"], "pass")      # 24 months is within 36; the contradiction is for the AI
+        self.assertEqual(v["R1"], "pass")
+
+    def test_weak_draft_fails_format_and_missing_sections(self):
+        doc, _ = read_document(sample("P2-weak-first-draft.pdf"))
+        v = verdicts(check_code_rules(G1, doc, Facts()))
+        self.assertEqual(v["R4"], "fail")       # 277-word abstract, missed by the old pipeline
+        self.assertEqual(v["R2"], "fail")       # 10 pt
+        self.assertEqual(v["R3"], "fail")       # Helvetica
+        for key in ["work_plan", "budget", "references"]:
+            self.assertEqual(v[f"S-{key}"], "fail", key)
+        self.assertEqual(v["R5"], "partial")    # no budget at all
+
+    def test_budget_rules_not_evaluated_without_facts(self):
+        doc, _ = read_document(sample("P1-strong-complete.pdf"))
+        v = verdicts(check_code_rules(G1, doc, None))
+        self.assertEqual(v["R5"], "not_evaluated")
+        self.assertEqual(v["R1"], "pass")       # pages don't need facts
+
+    def test_salaries_are_not_purchases(self):
+        doc, _ = read_document(sample("P1-strong-complete.pdf"))
+        facts = P1_FACTS.model_copy(deep=True)
+        facts.budget.items.append(BudgetItem(name="one JRF for 3 years", cost_lakh=14.8, head="Manpower"))
+        self.assertEqual(verdicts(check_code_rules(G1, doc, facts))["R9"], "pass")
+
+
+class ScoringTests(unittest.TestCase):
+    def crit(self, scores):
+        marks = [25, 30, 15, 15, 15]
+        return [CriterionResult(id=f"C{i}", name=f"c{i}", marks=m, score=s) for i, (m, s) in enumerate(zip(marks, scores), 1)]
+
+    def rule_result(self, verdict, severity="critical", checked_by="code", kind="limit"):
+        return RuleResult(id="X", text="x", severity=severity, kind=kind, checked_by=checked_by, verdict=verdict)
+
+    def test_weighted_by_marks(self):
+        s = compute_scores([self.rule_result("pass")], self.crit([5, 4, 4, 4, 3]), "full")
+        self.assertEqual(s.quality, round(100 * (25 * 5 + 30 * 4 + 15 * 4 + 15 * 4 + 15 * 3) / 5 / 100))
+        self.assertEqual(s.overall, s.quality)
+
+    def test_critical_failure_caps_overall_at_49(self):
+        s = compute_scores([self.rule_result("fail")], self.crit([5, 5, 4, 4, 4]), "full")
+        self.assertEqual(s.overall, 49)
+        self.assertTrue(s.capped)
+        self.assertEqual(s.critical_failed, 1)
+
+    def test_ai_judged_critical_failure_is_reported_but_does_not_cap(self):
+        s = compute_scores([self.rule_result("fail", checked_by="ai", kind="judgement")], self.crit([5, 5, 4, 4, 4]), "full")
+        self.assertEqual(s.critical_failed, 1)
+        self.assertFalse(s.capped)
+        self.assertGreater(s.overall, 49)
+
+    def test_out_of_scope_caps_at_20(self):
+        s = compute_scores([self.rule_result("fail", checked_by="ai", kind="scope")], self.crit([4] * 5), "full")
+        self.assertEqual(s.overall, 20)
+
+    def test_no_score_without_every_criterion(self):
+        crit = self.crit([5, 5, 4, 4, 4])
+        crit[2] = crit[2].model_copy(update={"score": None})
+        s = compute_scores([self.rule_result("pass")], crit, "full")
+        self.assertIsNone(s.overall)
+        self.assertIsNone(compute_scores([self.rule_result("pass")], self.crit([5] * 5), "instant").overall)
+
+    def test_not_evaluated_rules_are_left_out(self):
+        s = compute_scores([self.rule_result("pass"), self.rule_result("not_evaluated")], [], "instant")
+        self.assertEqual((s.rules_met, s.rules_total), (1, 1))
