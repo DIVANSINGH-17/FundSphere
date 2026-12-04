@@ -171,3 +171,123 @@ class ScoringTests(unittest.TestCase):
     def test_not_evaluated_rules_are_left_out(self):
         s = compute_scores([self.rule_result("pass"), self.rule_result("not_evaluated")], [], "instant")
         self.assertEqual((s.rules_met, s.rules_total), (1, 1))
+
+
+REVIEW_REPLY = {
+    "rules": [{"id": "R11", "verdict": "pass", "evidence": "Three measurable objectives", "section": "objectives"},
+              {"id": "R12", "verdict": "fail", "evidence": "No year-wise break-up", "section": "budget"},
+              {"id": "SCOPE", "verdict": "pass", "evidence": "Engineering project"}],
+    "criteria": [{"id": f"C{i}", "score": 4, "reason": "ok", "fix": "f"} for i in range(1, 6)],
+    "consistency_issues": [{"issue": "24 months can't cover three monsoons", "sections_involved": ["work_plan", "methodology"],
+                            "severity": "important", "suggestion": "Extend to 36 months"}],
+    "sections": [{"key": "methodology", "summary": "Sensors on 12 slopes", "strength": "s", "improvement": "i"},
+                 {"key": "budget", "summary": "Rs 82 lakh", "strength": "s", "improvement": "i"}],
+    "summary": "Strong idea, budget breaks rules.",
+    "top_fixes": ["Cut the budget to Rs. 60 lakh"],
+}
+
+
+class FakeModel:
+    """Replaces the provider call inside the gateway; answers by prompt type."""
+
+    def __init__(self, facts: Facts, fail_review: bool = False):
+        self.facts, self.fail_review, self.prompts = facts, fail_review, []
+
+    def __call__(self, prompt, *, model, temperature, max_output_tokens, thinking_budget):
+        self.prompts.append(prompt)
+        if "extract facts as numbers" in prompt:
+            return json.dumps(self.facts.model_dump()), (300, 120, 0)
+        if "funding committee" in prompt:
+            if self.fail_review:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            # Like a real review: a note for every section shown in full.
+            shown = re.findall(r"^### \[([\w-]+)\].*\)$", prompt, re.M)
+            reply = dict(REVIEW_REPLY, sections=[{"key": k, "summary": f"summary of {k}"} for k in shown])
+            return json.dumps(reply), (2500, 700, 200)
+        raise AssertionError("unexpected prompt: " + prompt[:80])
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        gateway._cooldown_until.clear()
+        self.patches = [mock.patch.object(gateway, "_FALLBACK_MODELS", []), mock.patch.object(gateway, "_GROQ_API_KEY", None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        gateway._cooldown_until.clear()
+
+    def run_review(self, fake, **kw):
+        with mock.patch.object(gateway, "_generate_gemini_sync", side_effect=fake):
+            return asyncio.run(run_review(guidance=G1, extraction_hash="g1", title="CRG", **kw))
+
+    def test_full_review_uses_two_calls_and_scores(self):
+        fake = FakeModel(P4_FACTS)
+        result = self.run_review(fake, level="full", pdf_bytes=sample("P4-inconsistent-budget.pdf"))
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(result.usage["calls"], 2)
+        self.assertEqual(set(result.usage["by_task"]), {"facts", "review"})
+        self.assertEqual(result.scores.overall, 49)          # 80 quality, capped by critical failures
+        self.assertTrue(result.scores.capped)
+        self.assertEqual(verdicts(result.rules)["R12"], "fail")
+        code_issues = " ".join(i.issue for i in result.consistency_issues if i.found_by == "code")
+        self.assertIn("Objective 4 has no matching part", code_issues)
+        self.assertIn("refers to a Co-PI", code_issues)
+        self.assertEqual(sum(1 for i in result.consistency_issues if i.found_by == "ai"), 1)
+        # The proposal is sent once, and the AI never re-judges what code decided.
+        review_prompt = fake.prompts[-1]
+        self.assertEqual(review_prompt.count("Rs. 82.0 lakh"), 1)
+        self.assertIn("R5 FAIL", review_prompt)
+
+    def test_instant_check_makes_one_small_call_and_no_score(self):
+        result = self.run_review(FakeModel(P1_FACTS), level="instant", pdf_bytes=sample("P1-strong-complete.pdf"))
+        self.assertEqual(result.usage["calls"], 1)
+        self.assertIsNone(result.scores.overall)
+        self.assertEqual(result.scores.critical_failed, 0)
+        self.assertIn("rules met", result.summary)
+
+    def test_failed_ai_review_is_reported_never_scored(self):
+        result = self.run_review(FakeModel(P1_FACTS, fail_review=True), level="full", pdf_bytes=sample("P1-strong-complete.pdf"))
+        self.assertEqual(result.status, "partial")
+        self.assertIsNone(result.scores.overall)
+        self.assertEqual(verdicts(result.rules)["R11"], "not_evaluated")
+        self.assertTrue(result.not_evaluated)
+
+    def test_unchanged_draft_reuses_everything(self):
+        first = self.run_review(FakeModel(P1_FACTS), level="full", pdf_bytes=sample("P1-strong-complete.pdf"))
+        fake = FakeModel(P1_FACTS)
+        again = self.run_review(fake, level="full", pdf_bytes=sample("P1-strong-complete.pdf"), previous=first)
+        self.assertEqual(fake.prompts, [])
+        self.assertEqual(again.usage["calls"], 0)
+        self.assertEqual(again.scores.overall, first.scores.overall)
+
+    def test_revision_sends_only_changed_sections_in_full(self):
+        first = self.run_review(FakeModel(P1_FACTS), level="full", pdf_bytes=sample("P1-strong-complete.pdf"))
+        changed = first.document.model_copy(deep=True)
+        meth = next(s for s in changed.sections if s.key == "methodology")
+        meth.text += " We will also add a rain radar."
+        meth.hash = "changed"
+        fake = FakeModel(P1_FACTS)
+        result = self.run_review(fake, level="full", document=changed, previous=first)
+        self.assertTrue(result.reused["facts"])               # budget/work plan/team unchanged
+        self.assertTrue(result.reused["incremental"])
+        prompt = fake.prompts[-1]
+        self.assertIn("rain radar", prompt)
+        self.assertIn("UNCHANGED", prompt)
+        abstract = first.document.sections_for("abstract")[0].text
+        self.assertNotIn(abstract[:120], prompt)              # unchanged text isn't re-sent
+
+    def test_scanned_proposal_is_rejected_before_any_ai_call(self):
+        scanned = os.path.join(SAMPLES, "..", "objective3", "05-scanned-no-text.pdf")
+        with open(scanned, "rb") as f:
+            data = f.read()
+        fake = FakeModel(P1_FACTS)
+        with self.assertRaises(UnreadableProposalError):
+            self.run_review(fake, level="full", pdf_bytes=data)
+        self.assertEqual(fake.prompts, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
