@@ -587,3 +587,63 @@ class FundingFitTests(unittest.TestCase):
     def test_a_real_budget_still_scores_the_overlap(self):
         self.assertEqual(funding_fit(UserProfile(preferredMinAmount=1_000_000, preferredMaxAmount=5_000_000), self.GRANT), 1.0)
         self.assertEqual(funding_fit(UserProfile(preferredMinAmount=10_000, preferredMaxAmount=500_000), self.GRANT), 0.0)
+
+
+class AlmostEligibleTests(unittest.TestCase):
+    PROFILE = UserProfile(hasPhd=False, yearsOfExperience=2, country="India", citizenship="India")
+
+    def gaps(self, **fields):
+        return eligibility_gaps(self.PROFILE, fields)
+
+    def test_every_broken_rule_is_listed(self):
+        gaps = self.gaps(requires_phd=True, min_experience_years=4, eligible_countries=["Kenya"])
+
+        self.assertEqual([g.kind for g in gaps], ["phd", "country", "experience"])
+
+    def test_a_phd_or_a_few_years_short_is_almost_eligible(self):
+        self.assertTrue(is_almost_eligible(self.gaps(requires_phd=True)))
+        self.assertTrue(is_almost_eligible(self.gaps(min_experience_years=5)))  # 3 years short
+        self.assertTrue(is_almost_eligible(self.gaps(requires_phd=True, min_experience_years=3)))
+
+    def test_rules_the_user_cant_change_or_far_off_are_not(self):
+        self.assertFalse(is_almost_eligible(self.gaps()))
+        self.assertFalse(is_almost_eligible(self.gaps(min_experience_years=6)))  # 4 years short
+        self.assertFalse(is_almost_eligible(self.gaps(requires_phd=True, citizenship_required=["Kenya"])))
+
+    def test_unknown_profile_values_never_create_a_gap(self):
+        self.assertEqual(eligibility_gaps(UserProfile(), {"requires_phd": True, "min_experience_years": 5}), [])
+
+    def test_disqualified_reason_is_the_first_gap(self):
+        fields = {"requires_phd": True, "min_experience_years": 5}
+
+        self.assertEqual(is_strictly_disqualified(self.PROFILE, fields),
+                         (True, "Grant requires PhD, but applicant does not have PhD"))
+
+
+class ExplanationTests(unittest.TestCase):
+    def explain(self, reply: str) -> list[RecommendationItem]:
+        from rag import llm_judge
+        items = [RecommendationItem(grantId=gid, finalScore=0.5, title=f"Grant {gid}") for gid in (1, 2, 3)]
+        client = mock.Mock()
+        client.chat.completions.create.return_value.choices = [mock.Mock(message=mock.Mock(content=reply))]
+        with mock.patch.multiple(settings, enable_llm_judge=True, groq_api_key_llm_judge="key"), \
+                mock.patch.object(llm_judge, "OpenAI", return_value=client):
+            return llm_judge.explain_candidates(UserProfile(), "solar", items)
+
+    def test_each_explanation_carries_an_honest_fit_rating(self):
+        items = self.explain(json.dumps({"explanations": [
+            {"grantId": 1, "fit": "strong", "reason": "About solar cells."},
+            {"grantId": 2, "fit": "Weak", "reason": "Funds marine biology, not solar work."},
+            {"grantId": 3, "fit": "excellent", "reason": "Unknown rating."},
+        ]}))
+
+        self.assertEqual([i.llmFit for i in items], ["strong", "weak", None])
+        self.assertEqual(items[1].reason, "Funds marine biology, not solar work.")
+        self.assertEqual(len(items), 3)  # a weak fit is described, never dropped
+
+    def test_the_prompt_asks_for_honesty_not_a_case_for_every_grant(self):
+        from rag import llm_judge
+        source = open(llm_judge.__file__, encoding="utf-8").read()
+
+        self.assertIn("Never invent a link", source)
+        self.assertNotIn("why it could be a fit", source)
