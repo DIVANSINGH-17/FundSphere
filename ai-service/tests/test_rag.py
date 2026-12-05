@@ -453,3 +453,75 @@ class CountryTests(unittest.TestCase):
         self.assertEqual(record["country_keys"], ["european union", UNRESOLVED_GROUP])
         self.assertIn("european union", spain)
         self.assertIn("european economic area", spain)
+
+
+class ChunkingTests(unittest.TestCase):
+    LIMIT = 120
+    HEADER = "Title: Quantum Sensing Grant\nAgency: DST\n"
+    BULLETS = "\n".join(f"- Support for activity {i} including travel, equipment and consumables" for i in range(25))
+
+    def chunks(self, **fields):
+        grant_data = GrantData(id=7, grantTitle="Quantum Sensing Grant", fundingAgency="DST", **fields)
+        with mock.patch.multiple(settings, enable_chunking=True, chunk_max_tokens=self.LIMIT, chunk_overlap_tokens=20):
+            return [r["chunk_text"] for r in build_pinecone_records(grant_data)]
+
+    def test_a_bulleted_description_splits_within_the_limit(self):
+        chunks = self.chunks(description=self.BULLETS)
+
+        self.assertGreater(len(chunks), 3)
+        for chunk in chunks:
+            self.assertLessEqual(estimate_tokens(chunk), self.LIMIT)
+
+    def test_every_chunk_starts_with_its_grant(self):
+        for chunk in self.chunks(description=self.BULLETS):
+            self.assertTrue(chunk.startswith(self.HEADER), chunk[:80])
+            self.assertGreater(len(chunk), len(self.HEADER))  # never the header alone
+
+    def test_a_short_grant_is_one_chunk(self):
+        self.assertEqual(self.chunks(description="Funds quantum sensors."),
+                         [self.HEADER + "Description: Funds quantum sensors."])
+
+    def test_one_endless_sentence_is_cut_into_word_runs(self):
+        pieces = chunk_text(" ".join(["word"] * 1000), max_tokens=100, overlap_tokens=10)
+
+        self.assertGreater(len(pieces), 1)
+        for piece in pieces:
+            self.assertLessEqual(estimate_tokens(piece), 100)
+        self.assertGreaterEqual(sum(piece.split().count("word") for piece in pieces), 1000)
+
+    def test_neighbouring_chunks_share_their_boundary_sentences(self):
+        text = " ".join(f"Sentence {i} about the lab." for i in range(60))
+        pieces = chunk_text(text, max_tokens=60, overlap_tokens=20)
+
+        self.assertGreater(len(pieces), 2)
+        for prev, nxt in zip(pieces, pieces[1:]):
+            last_sentence = "Sentence" + prev.rsplit("Sentence", 1)[-1]
+            self.assertIn(last_sentence, nxt)
+
+
+class IndexingTests(unittest.TestCase):
+    def test_a_grant_is_embedded_in_one_call_per_model(self):
+        calls = []
+
+        def embed(model, inputs, parameters):
+            calls.append((model, len(inputs), parameters["input_type"]))
+            return [mock.Mock(values=[0.1], sparse_indices=[1], sparse_values=[0.5]) for _ in inputs]
+
+        service = PineconeService.__new__(PineconeService)  # skips the API-key checks
+        service.pc = mock.Mock()
+        service.pc.inference.embed.side_effect = embed
+        service.index = mock.Mock()
+        service.index.list.return_value = []
+        service.namespace = "grants"
+
+        description = "\n".join(f"Line {i} on eligible costs." for i in range(70))
+        with mock.patch.multiple(settings, enable_chunking=True, chunk_max_tokens=200, chunk_overlap_tokens=20):
+            records = service.upsert_grant(GrantData(id=3, grantTitle="Big grant", description=description))
+
+        self.assertGreater(len(records), 1)
+        self.assertEqual(calls, [
+            ("llama-text-embed-v2", len(records), "passage"),
+            ("pinecone-sparse-english-v0", len(records), "passage"),
+        ])
+        upserted = service.index.upsert.call_args.kwargs["vectors"]
+        self.assertEqual([v["id"] for v in upserted], [r["id"] for r in records])
