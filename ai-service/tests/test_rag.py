@@ -115,3 +115,242 @@ class FakePinecone:
             {**d, "_rerank_score": self.rerank_scores.get(d["_grant_id"], 0.0), "_rerank_rank": i}
             for i, d in enumerate(ranked[:top_n], start=1)
         ]
+
+
+class FakeSpring:
+    def __init__(self, candidates=()):
+        self.candidates = list(candidates)
+
+    def keyword_search(self, query, user_profile=None, top_k=20):
+        return list(self.candidates)
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.multiple(settings, **PIPELINE_SETTINGS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def recommend(pinecone, spring=None, profile=PROFILE, query="solar energy research"):
+        rec = RecommenderService(spring or FakeSpring(), pinecone)
+        return rec.recommend(RecommendationRequest(userProfile=profile, userQuery=query, topK=10))
+
+    def test_expired_and_ineligible_grants_never_reach_the_reranker(self):
+        pinecone = FakePinecone(
+            [
+                grant(1, "Open grant", eligible_countries=["India"]),
+                grant(2, "Expired grant", deadline=PAST),
+                grant(3, "US-only grant", eligible_countries=["United States"]),
+                grant(4, "PhD-only grant", requires_phd=True),
+            ],
+            rerank_scores={1: 0.6, 2: 0.9, 3: 0.9, 4: 0.9},
+        )
+
+        resp = self.recommend(pinecone)
+
+        self.assertEqual(pinecone.reranked_ids, [1])
+        self.assertEqual([r.grantId for r in resp.results], [1])
+
+    def test_on_topic_near_misses_come_back_as_almost_eligible(self):
+        profile = PROFILE.model_copy(update={"yearsOfExperience": 3})
+        pinecone = FakePinecone(
+            [
+                grant(1, "Open grant"),
+                grant(3, "US-only grant", eligible_countries=["United States"]),
+                grant(4, "PhD-only solar grant", requires_phd=True),
+                grant(5, "Five-years solar grant", min_experience_years=5),
+                grant(6, "Ten-years solar grant", min_experience_years=10),
+                grant(7, "PhD-only off-topic grant", requires_phd=True),
+                grant(8, "PhD-only expired grant", deadline=PAST, requires_phd=True),
+            ],
+            rerank_scores={1: 0.6, 3: 0.9, 4: 0.5, 5: 0.8, 6: 0.9, 7: 0.01, 8: 0.9},
+        )
+
+        resp = self.recommend(pinecone, profile=profile)
+
+        self.assertEqual([r.grantId for r in resp.results], [1])
+        self.assertEqual([a.grantId for a in resp.almostEligible], [5, 4])
+        five_years = resp.almostEligible[0].gaps[0]
+        self.assertEqual((five_years.kind, five_years.yearsShort), ("experience", 2))
+        self.assertIn("about 2 years", five_years.howToQualify)
+        self.assertEqual(resp.almostEligible[1].gaps[0].kind, "phd")
+
+    def test_almost_eligible_is_capped_and_needs_rerank_scores(self):
+        near = [grant(gid, f"PhD-only grant {gid}", requires_phd=True) for gid in range(10, 15)]
+        pinecone = FakePinecone([grant(1, "Open grant"), *near], {gid: 0.5 for gid in range(1, 15)})
+
+        with mock.patch.object(settings, "almost_eligible_top_k", 2):
+            self.assertEqual(len(self.recommend(pinecone).almostEligible), 2)
+        with mock.patch.object(settings, "use_rerank", False):
+            self.assertEqual(self.recommend(pinecone).almostEligible, [])
+
+    def test_almost_eligible_shows_even_when_no_grant_is_eligible(self):
+        pinecone = FakePinecone([grant(4, "PhD-only solar grant", requires_phd=True)], {4: 0.5})
+
+        resp = self.recommend(pinecone)
+
+        self.assertEqual(resp.results, [])
+        self.assertEqual([a.grantId for a in resp.almostEligible], [4])
+
+    def test_a_failed_rerank_falls_back_to_rrf_instead_of_zero_scores(self):
+        class FailingRerank(FakePinecone):
+            def rerank(self, query, documents, top_n, text_field="text"):
+                return documents[:top_n]  # what PineconeService returns when the API call fails
+
+        pinecone = FailingRerank([grant(1, "Solar cells"), grant(2, "Any science")], {})
+
+        resp = self.recommend(pinecone)
+
+        self.assertEqual([r.matchType for r in resp.results], [None, None])  # not every grant "broad"
+        self.assertGreater(resp.results[0].semanticScore, 0.0)
+        self.assertNotIn("_rerank_score", resp.results[0].fields)
+
+    def test_keyword_only_candidates_are_hydrated_then_filtered(self):
+        pinecone = FakePinecone(
+            [grant(1, "Semantic hit")],
+            rerank_scores={1: 0.5, 5: 0.5, 6: 0.5},
+            store=[grant(5, "Keyword-only open grant"), grant(6, "Keyword-only expired grant", deadline=PAST)],
+        )
+        spring = FakeSpring([KeywordCandidate(grantId=5, keywordScore=0.3), KeywordCandidate(grantId=6, keywordScore=0.2)])
+
+        self.recommend(pinecone, spring)
+
+        self.assertEqual(sorted(pinecone.reranked_ids), [1, 5])
+
+    def test_no_results_when_every_candidate_is_ineligible(self):
+        pinecone = FakePinecone([grant(3, "US-only grant", eligible_countries=["United States"])], {3: 0.9})
+
+        resp = self.recommend(pinecone)
+
+        self.assertEqual(resp.results, [])
+
+    def test_semantic_signal_is_the_rerank_score_on_its_logit_scale(self):
+        pinecone = FakePinecone([grant(1, "Weak match A"), grant(2, "Weak match B")], {1: 0.04, 2: 0.02})
+
+        resp = self.recommend(pinecone)
+
+        top = resp.results[0]
+        self.assertEqual(top.grantId, 1)
+        self.assertAlmostEqual(top.semanticScore, relevance_from_rerank(0.04), places=5)  # not stretched to 1.0
+        self.assertLess(top.finalScore, 0.5)  # a weak pool shows as weak
+
+    def test_a_relevant_broad_scheme_outranks_an_eligible_off_topic_grant(self):
+        # The eval's typical scores: a broad scheme that suits the user ~0.016,
+        # an off-topic grant ~0.004. The off-topic one names the user's country,
+        # which on the raw scale was enough to put it first.
+        pinecone = FakePinecone(
+            [grant(1, "Off-topic but eligible", eligible_countries=["India"]), grant(2, "Broad scheme that suits")],
+            {1: 0.004, 2: 0.016},
+        )
+
+        resp = self.recommend(pinecone)
+
+        self.assertEqual([r.grantId for r in resp.results], [2, 1])
+
+    def test_relevance_spreads_the_low_end_and_keeps_the_order(self):
+        scores = [0.0, 0.001, 0.004, 0.016, 0.1, 0.5, 0.95, 1.0]
+        relevance = [relevance_from_rerank(s) for s in scores]
+
+        self.assertEqual(relevance, sorted(relevance))
+        self.assertGreater(relevance_from_rerank(0.016) - relevance_from_rerank(0.004), 0.1)
+        self.assertEqual((relevance[0], relevance[-1]), (0.0, 1.0))
+
+    def test_results_are_labelled_topic_or_broad_by_rerank_score(self):
+        pinecone = FakePinecone([grant(1, "Solar cells"), grant(2, "Any science")], {1: 0.6, 2: 0.02})
+
+        with mock.patch.object(settings, "topic_match_min_score", 0.1):
+            resp = self.recommend(pinecone)
+
+        self.assertEqual({r.grantId: r.matchType for r in resp.results}, {1: "topic", 2: "broad"})
+
+    def test_without_rerank_scores_no_result_is_labelled(self):
+        pinecone = FakePinecone([grant(1, "Solar cells")], {1: 0.6})
+
+        with mock.patch.object(settings, "use_rerank", False):
+            resp = self.recommend(pinecone)
+
+        self.assertIsNone(resp.results[0].matchType)
+
+    def test_pinecone_filter_keeps_the_deadline_clause_on_the_thin_results_retry(self):
+        pinecone = FakePinecone([grant(1, "Only grant")], {1: 0.5})  # < 5 hits triggers the retry
+
+        self.recommend(pinecone)
+
+        self.assertEqual(len(pinecone.filters), 2)
+        first, retry = (json.dumps(f) for f in pinecone.filters)
+        self.assertIn("deadline_epoch", first)
+        self.assertIn("country_keys", first)
+        self.assertIn("deadline_epoch", retry)
+        self.assertNotIn("country_keys", retry)
+
+    def test_keyword_and_semantic_channels_run_concurrently(self):
+        # Each channel waits for the other at the barrier. Run one after the
+        # other, the first would time out and both channels would come back empty.
+        barrier = threading.Barrier(2, timeout=5)
+
+        class WaitingPinecone(FakePinecone):
+            def batch_search(self, *args, **kwargs):
+                barrier.wait()
+                return super().batch_search(*args, **kwargs)
+
+        class WaitingSpring(FakeSpring):
+            def keyword_search(self, *args, **kwargs):
+                barrier.wait()
+                return super().keyword_search(*args, **kwargs)
+
+        pinecone = WaitingPinecone([grant(1, "Semantic hit")], {1: 0.5, 7: 0.5}, store=[grant(7, "Keyword hit")])
+        spring = WaitingSpring([KeywordCandidate(grantId=7, keywordScore=0.4)])
+        profile = UserProfile(researchInterests=[], keywords=[])  # one keyword query, no country retry
+
+        resp = self.recommend(pinecone, spring, profile=profile)
+
+        self.assertEqual(sorted(r.grantId for r in resp.results), [1, 7])
+
+
+    def test_tuner_reproduces_the_recommenders_ranking(self):
+        grants = [
+            grant(gid, f"Grant {gid}", **({"eligible_countries": ["India"]} if gid % 2 else {}))
+            for gid in range(1, 7)
+        ]
+        resp = self.recommend(FakePinecone(grants, {1: 0.30, 2: 0.32, 3: 0.10, 4: 0.50, 5: 0.05, 6: 0.31}))
+
+        query = "solar energy research"
+        candidates = [
+            (it.grantId, it.semanticScore, candidate_signals(PROFILE, query, it.fields), it.fields["_rerank_rank"])
+            for it in resp.results
+        ]
+        ranked = sorted(candidates, key=lambda c: (-blend(eval_run.current_weights(), c[1], c[2]), c[3]))
+
+        self.assertEqual([c[0] for c in ranked], [it.grantId for it in resp.results])
+
+    REWRITES = ["photovoltaic research funding", "solar cell programmes"]
+
+    def recommend_expanded(self, query="solar energy research", split=False):
+        pinecone = FakePinecone([grant(1, "Solar grant")], {1: 0.5})
+        with mock.patch.multiple(settings, enable_query_expansion=True, enable_profile_query_split=split), \
+                mock.patch.object(recommender_module, "expand_queries", return_value=self.REWRITES):
+            self.recommend(pinecone, query=query)
+        return pinecone.queries
+
+    def test_the_original_query_runs_alongside_its_expansions(self):
+        queries = self.recommend_expanded()
+
+        self.assertIn(build_user_query_text(PROFILE, "solar energy research"), queries)
+        for rewrite in self.REWRITES:
+            self.assertIn(rewrite, queries)
+
+    def test_split_keeps_the_full_profile_text_out_of_the_intent_channel(self):
+        queries = self.recommend_expanded(split=True)
+
+        self.assertNotIn(build_user_query_text(PROFILE, "solar energy research"), queries)
+        self.assertIn(build_profile_only_text(PROFILE), queries)  # the fit channel
+        for rewrite in self.REWRITES:
+            self.assertIn(rewrite, queries)
+
+    def test_without_a_query_the_profile_text_runs_alongside_its_expansions(self):
+        queries = self.recommend_expanded(query=None, split=True)
+
+        self.assertIn(build_user_query_text(PROFILE, None), queries)
+        for rewrite in self.REWRITES:
+            self.assertIn(rewrite, queries)
