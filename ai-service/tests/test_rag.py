@@ -354,3 +354,102 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(build_user_query_text(PROFILE, None), queries)
         for rewrite in self.REWRITES:
             self.assertIn(rewrite, queries)
+
+
+def hit(gid: int, score: float, chunk: str = "") -> SemanticHit:
+    return SemanticHit(grantId=gid, semanticScore=score, fields={"grant_id": gid, "chunk_text": chunk})
+
+
+class SemanticFusionTests(unittest.TestCase):
+    def test_query_variants_are_fused_by_rank_not_raw_score(self):
+        # The long query's hybrid scores run far higher (the sparse part grows
+        # with query length), but grant 2 tops two of the three variants.
+        per_query = {
+            "a long query": [hit(1, 40.0), hit(3, 39.0)],
+            "short a": [hit(2, 0.6), hit(3, 0.4)],
+            "short b": [hit(2, 0.7), hit(1, 0.3)],
+        }
+
+        class ByQuery:
+            def batch_search(self, queries, top_k, metadata_filter=None, alpha=0.7):
+                return [per_query[q] for q in queries]
+
+        rec = RecommenderService(FakeSpring(), ByQuery())
+        with mock.patch.object(settings, "enable_batch_embeddings", True):
+            hits = rec._run_semantic_queries(list(per_query), 0.7, None, None)
+
+        self.assertEqual([h.grantId for h in hits], [2, 1, 3])
+
+    def test_each_grant_keeps_the_chunk_from_its_best_ranking(self):
+        fused = RecommenderService._weighted_rrf_semantic(
+            [([hit(1, 50.0), hit(2, 49.0, "second for the long query")], 1.0),
+             ([hit(2, 0.4, "first for the short query")], 1.0)],
+            k=60,
+        )
+
+        self.assertEqual(fused[0].grantId, 2)
+        self.assertEqual(fused[0].fields["chunk_text"], "first for the short query")
+
+
+class CountryTests(unittest.TestCase):
+    US = UserProfile(country="United States")
+
+    def test_spellings_reduce_to_one_canonical_name(self):
+        self.assertEqual(canonical_country("USA"), "united states")
+        self.assertEqual(canonical_country("  The United  Kingdom "), "united kingdom")
+        self.assertEqual(canonical_country("Kenya"), "kenya")
+        self.assertEqual(country_keys(["All countries", "Open to all", "Worldwide"]), ["any"])
+
+    def test_alias_and_open_to_all_grants_are_not_disqualified(self):
+        for countries in (["USA"], ["All countries"], ["Open to all nationalities"], ["Kenya", "Global"]):
+            self.assertFalse(is_strictly_disqualified(self.US, {"eligible_countries": countries})[0], countries)
+        self.assertTrue(is_strictly_disqualified(self.US, {"eligible_countries": ["Kenya"]})[0])
+
+    def test_citizenship_compares_the_same_names(self):
+        uk = UserProfile(citizenship="UK")
+        self.assertFalse(is_strictly_disqualified(uk, {"citizenship_required": ["United Kingdom"]})[0])
+        self.assertFalse(is_strictly_disqualified(uk, {"citizenship_required": ["Open"]})[0])
+        self.assertTrue(is_strictly_disqualified(uk, {"citizenship_required": ["India"]})[0])
+
+    def test_missing_data_is_never_a_conflict(self):
+        self.assertTrue(country_allows([], "India"))
+        self.assertTrue(country_allows(["Kenya"], None))
+
+    def test_pinecone_filter_matches_the_keys_stored_at_indexing(self):
+        clause = RecommenderService._country_clause(UserProfile(country="U.S.A."))
+        record = build_pinecone_records(GrantData(id=1, grantTitle="T", eligibleCountries=["USA", "All countries"]))[0]
+
+        self.assertEqual(clause["$or"][0], {"country_keys": {"$in": ["united states", "any", UNRESOLVED_GROUP]}})
+        self.assertEqual(record["country_keys"], ["united states", "any"])
+
+    # As the ERC Starting Grant was extracted: open to hosts in the EU and in
+    # Horizon Europe's associated countries (the UK among them).
+    ERC = ["EU Member States", "associated countries"]
+
+    def test_a_region_admits_its_member_countries(self):
+        for country in ("Spain", "Germany", "Republic of Ireland"):
+            self.assertTrue(country_allows(["EU Member States"], country), country)
+            self.assertTrue(country_allows(["EEA"], country), country)
+        self.assertTrue(country_allows(["EEA countries"], "Norway"))
+        self.assertFalse(country_allows(["EU Member States"], "India"))
+        self.assertFalse(country_allows(["Nordics"], "Spain"))
+
+    def test_a_group_we_cannot_resolve_rules_nobody_out(self):
+        for country in ("United Kingdom", "India", "Spain"):
+            self.assertFalse(is_strictly_disqualified(UserProfile(country=country), {"eligible_countries": self.ERC})[0], country)
+        for group in ("Countries associated with the LIFE Programme", "Low- and middle-income countries",
+                      "Non-associated third countries", "Africa", "Others"):
+            self.assertEqual(canonical_country(group), UNRESOLVED_GROUP, group)
+
+    def test_country_names_are_not_mistaken_for_groups(self):
+        self.assertEqual(canonical_country("South Africa"), "south africa")
+        self.assertEqual(canonical_country("United States"), "united states")
+        self.assertEqual(canonical_country("Republic of Ireland"), "ireland")
+
+    def test_regions_reach_the_index_and_the_pinecone_filter(self):
+        record = build_pinecone_records(GrantData(id=1, grantTitle="ERC", eligibleCountries=self.ERC))[0]
+        spain = RecommenderService._country_clause(UserProfile(country="Spain"))["$or"][0]["country_keys"]["$in"]
+
+        self.assertEqual(record["country_keys"], ["european union", UNRESOLVED_GROUP])
+        self.assertIn("european union", spain)
+        self.assertIn("european economic area", spain)
