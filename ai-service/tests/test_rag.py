@@ -647,3 +647,70 @@ class ExplanationTests(unittest.TestCase):
 
         self.assertIn("Never invent a link", source)
         self.assertNotIn("why it could be a fit", source)
+
+
+class CacheKeyTests(unittest.TestCase):
+    def key(self, profile, **request):
+        req = RecommendationRequest(userProfile=profile, userQuery="solar", **request)
+        return query_cache.make_key(profile, req, 10, True)
+
+    def test_any_profile_change_is_a_new_key(self):
+        base = UserProfile(country="India", researchBio="Solar cells.", yearsOfExperience=2, preferredGrantType="Fellowship")
+        self.assertEqual(self.key(base), self.key(base.model_copy()))
+        for change in ({"researchBio": "Wind turbines."}, {"yearsOfExperience": 9}, {"preferredGrantType": "Research Grant"}):
+            self.assertNotEqual(self.key(base), self.key(base.model_copy(update=change)), change)
+
+    def test_request_alpha_and_settings_are_part_of_the_key(self):
+        profile = UserProfile(country="India")
+        before = self.key(profile)
+        self.assertNotEqual(before, self.key(profile, alpha=0.3))
+        with mock.patch.object(settings, "enable_hyde", not settings.enable_hyde):
+            self.assertNotEqual(before, self.key(profile))
+
+
+class KeywordOverlapTests(unittest.TestCase):
+    def score(self, title, keywords=(), query=None):
+        return keyword_overlap_score(UserProfile(keywords=list(keywords)), query, {"grant_title": title})
+
+    def test_matches_whole_words_only(self):
+        self.assertEqual(self.score("AI for public health", keywords=["ai"]), 1.0)
+        self.assertEqual(self.score("Maintain the chair", keywords=["ai"]), 0.0)
+
+    def test_keywords_match_as_phrases(self):
+        self.assertEqual(self.score("Machine-learning methods", keywords=["machine learning"]), 1.0)
+        self.assertEqual(self.score("Machine tools for learning centres", keywords=["machine learning"]), 0.0)
+
+    def test_generic_query_words_are_ignored(self):
+        self.assertEqual(self.score("Any grant at all", query="looking for research grants"), 0.0)
+        self.assertEqual(self.score("Network security", query="grants for networks"), 1.0)
+
+
+class EligibilityScoreTests(unittest.TestCase):
+    PROFILE = UserProfile(country="India", applicantType="Researcher", institutionType="University",
+                          researchInterests=["Physics"])
+
+    def test_unknown_metadata_scores_between_mismatch_and_match(self):
+        unknown = eligibility_score(self.PROFILE, {})
+        mismatch = eligibility_score(self.PROFILE, {
+            "eligible_countries": ["Kenya"], "eligible_applicants": ["Startup"],
+            "institution_type": ["Industry"], "field": ["Agriculture"],
+        })
+        match = eligibility_score(self.PROFILE, {
+            "eligible_countries": ["India"], "eligible_applicants": ["Researcher"],
+            "institution_type": ["University"], "field": ["Physics"],
+        })
+        self.assertAlmostEqual(unknown, 0.5)
+        self.assertAlmostEqual(mismatch, 0.0)
+        self.assertAlmostEqual(match, 1.0)
+
+    def test_profile_labels_match_how_grants_word_them(self):
+        def strength(value, grant_values, aliases=APPLICANT_ALIASES):
+            return _match_strength(value, grant_values, aliases)
+
+        self.assertEqual(strength("Researcher", ["Scientists", "Researchers"]), 1.0)  # plural folded
+        self.assertEqual(strength("Startup Company", ["startups", "SMEs"]), 0.7)
+        self.assertEqual(strength("Professor Faculty", ["faculties"]), 0.7)
+        self.assertEqual(strength("Nonprofit Organization", ["NGOs"]), 0.7)
+        self.assertEqual(strength("Student", ["companies"]), 0.0)
+        self.assertEqual(strength("Academic Institutions", ["academic institution"], INSTITUTION_ALIASES), 1.0)
+        self.assertEqual(strength("Government Lab", ["government", "public"], INSTITUTION_ALIASES), 0.7)
