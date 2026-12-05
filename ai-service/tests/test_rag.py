@@ -525,3 +525,65 @@ class IndexingTests(unittest.TestCase):
         ])
         upserted = service.index.upsert.call_args.kwargs["vectors"]
         self.assertEqual([v["id"] for v in upserted], [r["id"] for r in records])
+
+
+class SearchTextTests(unittest.TestCase):
+    PROFILE = UserProfile(
+        country="India", institutionType="Research Institute", applicantType="Researcher",
+        careerStage="Research Assistant", preferredMinAmount=300000, preferredGrantType="Fellowship",
+        researchBio="Works on perovskite solar cells.", researchInterests=["Solar Energy"],
+        keywords=["perovskite"], department="Materials Science",
+    )
+    ELIGIBILITY_WORDS = ("India", "Research Institute", "Research Assistant", "300000", "Fellowship")
+
+    def test_search_text_is_the_topic_only(self):
+        text = build_user_query_text(self.PROFILE, "stability funding")
+
+        for topic in ("perovskite solar cells", "Solar Energy", "perovskite", "Materials Science", "stability funding"):
+            self.assertIn(topic, text)
+        for word in self.ELIGIBILITY_WORDS:
+            self.assertNotIn(word, text)
+
+    def test_the_llm_prompts_get_the_topic_only(self):
+        from rag.hyde import _build_user_prompt
+        prompt = _build_user_prompt(self.PROFILE, "stability funding")
+
+        self.assertIn("perovskite", prompt)
+        for word in self.ELIGIBILITY_WORDS:
+            self.assertNotIn(word, prompt)
+
+    def test_eligibility_text_comes_back_for_comparison(self):
+        with mock.patch.object(settings, "search_with_eligibility_text", True):
+            text = build_user_query_text(self.PROFILE)
+
+        self.assertIn("Researcher country: India.", text)
+        self.assertIn("Preferred grant type: Fellowship.", text)
+
+
+class PhdRequirementTests(unittest.TestCase):
+    STUDENT = UserProfile(hasPhd=False)
+
+    def disqualified(self, applicants):
+        return is_strictly_disqualified(self.STUDENT, {"requires_phd": True, "eligible_applicants": applicants})[0]
+
+    def test_a_grant_open_to_phd_students_is_not_hidden_from_them(self):
+        # Real extractions from the corpus that carried requires_phd anyway.
+        for applicants in (["Indian citizens pursuing a Ph.D.", "Indian citizens with a Ph.D."],
+                           ["Ph.D. Students", "Researchers with Ph.D."], ["PhD students"],
+                           ["Doctoral scholars"], ["Students enrolled in a PhD"]):
+            self.assertFalse(self.disqualified(applicants), applicants)
+
+    def test_a_grant_for_phd_holders_still_excludes_students(self):
+        for applicants in (["Researchers with Ph.D."], ["Postdocs", "Scientists with PhDs"], []):
+            self.assertTrue(self.disqualified(applicants), applicants)
+
+
+class FundingFitTests(unittest.TestCase):
+    GRANT = {"funding_amount_min": 3_500_000, "funding_amount_max": 3_500_000}
+
+    def test_a_zero_budget_is_no_preference(self):
+        self.assertEqual(funding_fit(UserProfile(preferredMinAmount=0, preferredMaxAmount=0), self.GRANT), 0.5)
+
+    def test_a_real_budget_still_scores_the_overlap(self):
+        self.assertEqual(funding_fit(UserProfile(preferredMinAmount=1_000_000, preferredMaxAmount=5_000_000), self.GRANT), 1.0)
+        self.assertEqual(funding_fit(UserProfile(preferredMinAmount=10_000, preferredMaxAmount=500_000), self.GRANT), 0.0)
