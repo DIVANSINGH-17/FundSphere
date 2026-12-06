@@ -714,3 +714,64 @@ class EligibilityScoreTests(unittest.TestCase):
         self.assertEqual(strength("Student", ["companies"]), 0.0)
         self.assertEqual(strength("Academic Institutions", ["academic institution"], INSTITUTION_ALIASES), 1.0)
         self.assertEqual(strength("Government Lab", ["government", "public"], INSTITUTION_ALIASES), 0.7)
+
+
+class SpringClientTests(unittest.TestCase):
+    def test_keyword_search_filters_by_country_only(self):
+        client = SpringBootClient()
+        with mock.patch.object(client, "_post", return_value=[]) as post:
+            client.keyword_search("solar", UserProfile(country="India", applicantType="Researcher"), top_k=5)
+        body = post.call_args.args[1]
+        self.assertEqual(body["country"], "India")
+        self.assertNotIn("applicantType", body)
+        self.assertNotIn("institutionType", body)
+        self.assertEqual(body["includeClosed"], not settings.exclude_expired_grants)
+
+
+class EvalMetricTests(unittest.TestCase):
+    RATINGS = {1: 3, 2: 2, 3: 0, 4: 2}  # relevant: 1, 2, 4
+
+    def test_relevant_grants_the_config_missed_lower_recall_and_ndcg(self):
+        recall, mrr, ndcg = eval_run.score_case([1, 3], self.RATINGS, k=10)
+        self.assertAlmostEqual(recall, 1 / 3)
+        self.assertAlmostEqual(mrr, 1.0)
+        self.assertLess(ndcg, 1.0)
+
+    def test_finding_every_relevant_grant_in_ideal_order_scores_one(self):
+        recall, mrr, ndcg = eval_run.score_case([1, 2, 4, 3], self.RATINGS, k=10)
+        self.assertAlmostEqual(recall, 1.0)
+        self.assertAlmostEqual(ndcg, 1.0)
+
+    def test_only_the_top_k_counts(self):
+        recall, _, _ = eval_run.score_case([3, 1, 2, 4], self.RATINGS, k=2)
+        self.assertAlmostEqual(recall, 1 / 3)
+
+    def test_ratings_of_grants_now_expired_no_longer_count(self):
+        labels = {"1": {"rating": 3, "deadline": PAST}, "2": {"rating": 2, "deadline": FUTURE}, "3": {"rating": 1}}
+        self.assertEqual(eval_run.live_ratings(labels), {2: 2, 3: 1})
+
+    def test_a_case_is_scored_only_when_every_returned_grant_is_rated(self):
+        run = eval_run.Run("current", {}, results={
+            "rated": [RecommendationItem(grantId=1, finalScore=0.5)],
+            "unrated": [RecommendationItem(grantId=2, finalScore=0.5)],
+            "irrelevant": [RecommendationItem(grantId=3, finalScore=0.5)],
+        })
+        cases = [{"id": case_id} for case_id in ("rated", "unrated", "irrelevant")]
+        labels = {"rated": {"1": {"rating": 3}}, "irrelevant": {"3": {"rating": 0}}}
+
+        skipped = eval_run.score([run], cases, labels, k=10)
+
+        self.assertEqual(set(skipped), {"unrated", "irrelevant"})
+        self.assertEqual(run.scores["rated"], (1.0, 1.0, 1.0))
+
+
+class CompareOverrideTests(unittest.TestCase):
+    def test_values_are_typed_like_the_setting(self):
+        overrides = eval_run.parse_overrides(["ENABLE_HYDE=false", "RRF_K=40", "WEIGHT_SEMANTIC=0.6"])
+        self.assertEqual(overrides, {"enable_hyde": False, "rrf_k": 40, "weight_semantic": 0.6})
+
+    def test_unknown_names_and_bad_values_stop_the_run(self):
+        with self.assertRaises(SystemExit):
+            eval_run.parse_overrides(["ENABLE_HYDEE=false"])
+        with self.assertRaises(SystemExit):
+            eval_run.parse_overrides(["RRF_K=lots"])
