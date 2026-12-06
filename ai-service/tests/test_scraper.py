@@ -161,3 +161,76 @@ class BroaderKeywordTests(unittest.TestCase):
     def test_public_notice_of_a_call_is_kept(self):
         found, _, _ = crawl({AGENCY: '<a href="/n">Public Notice: Call for Proposals under the Scheme</a>'}, AGENCY)
         self.assertEqual(found, ["https://agency.example.gov.in/n"])
+
+
+class PaginationTests(unittest.TestCase):
+    """A listing's next pages are followed, up to MAX_LISTING_PAGES (3)."""
+
+    PAGES = {
+        AGENCY: '<a href="/a">Research Grant A</a> <a href="?page=2">Next ›</a>',
+        AGENCY + "?page=2": '<a href="/b">Research Grant B</a> <a href="?page=3">3</a>',
+        AGENCY + "?page=3": '<a href="/c">Research Grant C</a> <a rel="next" href="?page=4">More</a>',
+        AGENCY + "?page=4": '<a href="/d">Research Grant D</a>',
+    }
+
+    def test_follows_next_and_numbered_links_up_to_three_pages(self):
+        found, _, _ = crawl(self.PAGES, AGENCY)
+        base = "https://agency.example.gov.in"
+        self.assertEqual(found, [base + "/a", base + "/b", base + "/c"])
+
+    def test_page_links_are_never_candidates(self):
+        found, _, _ = crawl(self.PAGES, AGENCY)
+        self.assertFalse(any("page=" in url for url in found))
+
+    def test_last_page_arrows_and_other_sites_are_not_followed(self):
+        pages = {
+            AGENCY: '<a href="/a">Research Grant A</a> <a href="?page=9">»»</a> '
+                    '<a href="https://elsewhere.example.org/?page=2">Next</a>',
+            AGENCY + "?page=9": '<a href="/z">Research Grant Z</a>',
+        }
+        found, _, _ = crawl(pages, AGENCY)
+        self.assertEqual(found, ["https://agency.example.gov.in/a"])
+
+
+class JavaScriptRenderTests(unittest.TestCase):
+    """A seed with no grant links in its plain HTML is rendered through Firecrawl."""
+
+    SHELL = '<html><body><div id="root"></div><script src="/app.js"></script></body></html>'
+
+    def test_script_built_seed_is_rendered_and_its_links_found(self):
+        found, calls, stats = crawl({AGENCY: self.SHELL}, AGENCY,
+                                    rendered={AGENCY: '<a href="/call-1">Call for Proposals 2026</a>'})
+        self.assertEqual(calls, [AGENCY])
+        self.assertEqual(found, ["https://agency.example.gov.in/call-1"])
+        self.assertEqual(stats.get("renders"), 1)
+
+    def test_dry_run_only_counts_what_it_would_render(self):
+        found, calls, stats = crawl({AGENCY: self.SHELL}, AGENCY, render=False)
+        self.assertEqual(calls, [])
+        self.assertEqual(found, [])
+        self.assertEqual(stats.get("would_render"), 1)
+
+    def test_plain_html_seed_with_links_is_never_rendered(self):
+        _, calls, _ = crawl({AGENCY: '<a href="/a">Research Grant A</a>'}, AGENCY)
+        self.assertEqual(calls, [])
+
+    def test_site_that_refuses_us_is_not_rendered(self):
+        found, calls, _ = crawl({}, AGENCY)  # every fetch fails
+        self.assertEqual((found, calls), ([], []))
+
+    def test_renders_stop_at_the_per_seed_cap(self):
+        base = "https://agency.example.gov.in"
+        pages = {AGENCY: self.SHELL, base + "/schemes": self.SHELL, base + "/fellowships": self.SHELL}
+        rendered = {
+            AGENCY: '<a href="/schemes">Schemes</a> <a href="/fellowships">Fellowships</a>',
+            base + "/schemes": '<a href="/x">Seed Grant Scheme X</a>',
+            base + "/fellowships": '<a href="/y">Senior Fellowship Y</a>',
+        }
+        with mock.patch.object(firecrawl_scraper, "MAX_RENDERS_PER_SEED", 2):
+            found, calls, _ = crawl(pages, AGENCY, rendered=rendered)
+        self.assertEqual(calls, [AGENCY, base + "/schemes"])
+        self.assertEqual(found, [base + "/x"])
+
+
+if __name__ == "__main__":
+    unittest.main()
