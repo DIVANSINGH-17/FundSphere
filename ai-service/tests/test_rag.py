@@ -775,3 +775,81 @@ class CompareOverrideTests(unittest.TestCase):
             eval_run.parse_overrides(["ENABLE_HYDEE=false"])
         with self.assertRaises(SystemExit):
             eval_run.parse_overrides(["RRF_K=lots"])
+
+
+class TuneTests(unittest.TestCase):
+    FIT_HEAVY = {"semantic": 0.2, "eligibility": 0.4, "keyword": 0.4, "funding": 0.0, "freshness": 0.0}
+    SEMANTIC_HEAVY = {"semantic": 0.8, "eligibility": 0.05, "keyword": 0.05, "funding": 0.05, "freshness": 0.05}
+
+    @staticmethod
+    def case(relevant_is_on_topic: bool) -> "eval_run.TuneCase":
+        """Grant 1 is on-topic but a poor fit on paper; grant 2 the reverse.
+        FIT_HEAVY ranks grant 2 first, SEMANTIC_HEAVY grant 1."""
+        on_topic = {"eligibility": 0.0, "keyword": 0.0, "funding": 0.5, "freshness": 0.5, "adjustment": 0.0}
+        off_topic = {"eligibility": 1.0, "keyword": 1.0, "funding": 0.5, "freshness": 0.5, "adjustment": 0.0}
+        ratings = {1: 3, 2: 0} if relevant_is_on_topic else {1: 0, 2: 3}
+        return eval_run.TuneCase(ratings=ratings, candidates=[(1, 0.9, on_topic, 1), (2, 0.1, off_topic, 2)])
+
+    def test_grid_starts_with_current_weights_and_every_set_sums_to_one(self):
+        grid = eval_run.weight_grid()
+        self.assertEqual(grid[0], eval_run.current_weights())
+        self.assertTrue(30 <= len(grid) <= 50)
+        for weights in grid[1:]:
+            self.assertAlmostEqual(sum(weights.values()), 1.0, places=6)
+
+    def test_suggests_weights_that_win_on_unseen_cases(self):
+        cases = {f"c{i}": self.case(relevant_is_on_topic=True) for i in range(8)}
+
+        result = eval_run.tune_weights(cases, [self.FIT_HEAVY, self.SEMANTIC_HEAVY], k=10)
+
+        self.assertEqual(result.best, self.SEMANTIC_HEAVY)
+        self.assertTrue(result.suggest)
+
+    def test_rejects_weights_that_only_win_on_the_cases_they_were_picked_on(self):
+        # Even-numbered cases favour SEMANTIC_HEAVY, odd ones FIT_HEAVY: whichever
+        # set one half picks, the other half doesn't confirm it.
+        cases = {f"c{i}": self.case(relevant_is_on_topic=i % 2 == 0) for i in range(8)}
+
+        result = eval_run.tune_weights(cases, [self.FIT_HEAVY, self.SEMANTIC_HEAVY], k=10)
+
+        self.assertFalse(result.suggest)
+
+    def test_keeps_current_weights_on_a_tie(self):
+        cases = {f"c{i}": self.case(relevant_is_on_topic=True) for i in range(8)}
+
+        result = eval_run.tune_weights(cases, [self.SEMANTIC_HEAVY, dict(self.SEMANTIC_HEAVY, semantic=0.9)], k=10)
+
+        self.assertEqual(result.best, self.SEMANTIC_HEAVY)
+        self.assertFalse(result.suggest)
+
+
+class RatingTests(unittest.TestCase):
+    ITEMS = [RecommendationItem(grantId=gid, finalScore=0.5, title=f"Grant {gid}") for gid in (1, 2)]
+
+    def rate(self, reply):
+        labels = {}
+        run = eval_run.Run("current", {}, results={"case": self.ITEMS})
+        with mock.patch.object(eval_run, "llm_client", return_value=(None, "model")), \
+                mock.patch.object(eval_run, "chat", return_value=reply), \
+                mock.patch.object(eval_run, "save_labels"):
+            eval_run.rate_missing([run], [{"id": "case", "profile": {}, "query": "q"}], labels)
+        return labels
+
+    def test_a_failed_judge_call_records_nothing(self):
+        self.assertEqual(self.rate(""), {})
+
+    def test_only_grants_the_judge_rated_are_recorded(self):
+        labels = self.rate('[{"grantId": 1, "rating": 3, "reason": "fits"}]')
+        self.assertEqual(labels, {"case": {"1": {"rating": 3, "title": "Grant 1", "deadline": None, "reason": "fits"}}})
+
+    def test_existing_ratings_are_never_re_rated(self):
+        labels = {"case": {"1": {"rating": 0}, "2": {"rating": 1}}}
+        run = eval_run.Run("current", {}, results={"case": self.ITEMS})
+        with mock.patch.object(eval_run, "llm_client") as client:
+            eval_run.rate_missing([run], [{"id": "case", "profile": {}, "query": "q"}], labels)
+        client.assert_not_called()
+        self.assertEqual(labels["case"]["1"], {"rating": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()
