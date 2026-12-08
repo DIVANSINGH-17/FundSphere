@@ -293,3 +293,69 @@ class AskGuidelinesTests(unittest.TestCase):
     def test_rejects_an_empty_answer(self):
         with self.assertRaises(ValueError):
             qa.clean_answer({"status": "answered", "answer": " "}, qa.QuoteLocator(PAGES), True)
+
+
+class PdfPagesTests(unittest.TestCase):
+    def test_keeps_empty_pages_so_numbers_stay_correct(self):
+        pages = extract_pages(make_pdf(["First page text", "", "Annexure-II endorsement"]))
+        self.assertEqual(len(pages), 3)
+        self.assertIn("First page", pages[0])
+        self.assertEqual(pages[1].strip(), "")
+        self.assertIn("Annexure-II", pages[2])
+
+    def test_bad_bytes_return_empty_list(self):
+        self.assertEqual(extract_pages(b"not a pdf"), [])
+
+
+class SourceFetchTests(unittest.TestCase):
+    def test_refuses_local_and_private_hosts(self):
+        for url in ["http://localhost:8080/api/grants", "http://127.0.0.1/", "http://192.168.1.5/x.pdf",
+                    "ftp://example.org/file.pdf"]:
+            with self.subTest(url=url), self.assertRaises(SourceFetchError):
+                _check_public_host(url)
+
+    def test_finds_linked_guidelines_pdf(self):
+        from bs4 import BeautifulSoup
+        html = """
+          <a href="/files/annual-report.pdf">Annual report</a>
+          <a href="docs/CRG_Guidelines_2026.pdf">Download</a>
+          <a href="/apply">Apply now</a>
+        """
+        found = _find_guidelines_pdf(BeautifulSoup(html, "html.parser"), "https://anrf.gov.in/calls/crg/")
+        self.assertEqual(found, "https://anrf.gov.in/calls/crg/docs/CRG_Guidelines_2026.pdf")
+
+
+
+class ItemsFromRulesTests(unittest.TestCase):
+    def test_checkable_rules_missing_from_checklist_are_added_once(self):
+        from workspace.extractor import items_from_rules
+        from workspace.schemas import ChecklistItem, ProposalRule
+        rules = [
+            ProposalRule(id="R1", text="Proposal must not exceed 25 pages", kind="limit", metric="pages",
+                         operator="max", value=25, source_quote="shall not exceed 25 pages", source_page=15, source_verified=True),
+            ProposalRule(id="R2", text="Overhead limited to 8% of total cost", kind="limit", metric="overhead_percent",
+                         operator="max", value=8),
+            ProposalRule(id="R3", text="No vehicles", kind="forbidden_item", keywords=["vehicle"]),
+            ProposalRule(id="R4", text="Objectives must be measurable", kind="judgement"),
+        ]
+        items = [ChecklistItem(category="budget", text="Overhead charges limited to 8% of total project cost")]
+        added = items_from_rules(rules, items)
+        self.assertEqual([(i.category, i.text) for i in added],
+                         [("format", "Proposal must not exceed 25 pages"), ("budget", "No vehicles")])
+        self.assertEqual(added[0].source_page, 15)
+        self.assertTrue(added[0].source_verified)
+
+    def test_same_sentence_with_a_second_limit_is_still_added(self):
+        from workspace.extractor import items_from_rules
+        from workspace.schemas import ChecklistItem, ProposalRule
+        quote = "Overhead charges shall be 10% of the total cost, subject to a maximum of Rs. 5 lakh."
+        items = [ChecklistItem(category="budget", text="Overhead max 10 percent of total cost", source_quote=quote)]
+        rules = [ProposalRule(id="R1", text="Overhead max 10 percent", kind="limit", metric="overhead_percent",
+                              operator="max", value=10, source_quote=quote),
+                 ProposalRule(id="R2", text="Overhead max Rs. 5 lakh", kind="limit", metric="overhead_amount",
+                              operator="max", value=5, source_quote=quote)]
+        self.assertEqual([i.text for i in items_from_rules(rules, items)], ["Overhead max Rs. 5 lakh"])
+
+
+if __name__ == "__main__":
+    unittest.main()
