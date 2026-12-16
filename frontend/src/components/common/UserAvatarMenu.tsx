@@ -1,0 +1,115 @@
+import { useState, useRef, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { motion, AnimatePresence } from 'framer-motion';
+import { User, LogOut } from 'lucide-react';
+import { loadSession, signOut } from '../../services/authService';
+import { useResearcher } from '../../context/useResearcher';
+import { useProfilePhoto } from '../../hooks/useProfilePhoto';
+
+interface UserAvatarMenuProps {
+  researcherId?: number;
+  /** Open the menu under the avatar (page headers) or over it (the phone tab bar). */
+  placement?: 'below' | 'above';
+  size?: 'md' | 'sm';
+}
+
+function getInitials(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+export default function UserAvatarMenu({ researcherId, placement = 'below', size = 'md' }: UserAvatarMenuProps) {
+  const navigate = useNavigate();
+  const { setResearcher } = useResearcher();
+  const [isOpen, setIsOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const session = loadSession();
+  const initials = session ? getInitials(session.user.fullName) : '?';
+
+  const profileImage = useProfilePhoto(researcherId);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    if (isOpen) {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [isOpen]);
+
+  const openProfile = () => {
+    setIsOpen(false);
+    navigate('/profile');
+  };
+
+  const handleLogout = () => {
+    setIsOpen(false);
+    signOut();
+    // Drop the cached profile too, as the Profile page's sign-out does: with it
+    // still cached, /auth would send the signed-out user back to /discovery.
+    setResearcher(null);
+    navigate('/auth', { replace: true });
+  };
+
+  return (
+    <div className="relative z-50" ref={containerRef}>
+      <button
+        onClick={() => setIsOpen(!isOpen)}
+        className={`${size === 'sm' ? 'w-8 h-8 text-xs' : 'w-9 h-9 text-sm'} rounded-full bg-primary-600 text-white font-semibold flex items-center justify-center hover:ring-2 hover:ring-primary-200 focus:outline-none focus:ring-2 focus:ring-primary-300 transition-all overflow-hidden cursor-pointer`}
+        aria-label="Open user menu"
+        aria-expanded={isOpen}
+      >
+        {profileImage ? (
+          <img src={profileImage} alt="Profile" className="w-full h-full object-cover" />
+        ) : (
+          initials
+        )}
+      </button>
+
+      <AnimatePresence>
+        {isOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: placement === 'above' ? 8 : -8, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: placement === 'above' ? 8 : -8, scale: 0.96 }}
+            transition={{ duration: 0.15, ease: 'easeOut' }}
+            className={`absolute right-0 ${placement === 'above' ? 'bottom-full mb-3' : 'mt-2'} w-56 bg-white border border-brand-200 rounded-xl shadow-xs py-1.5 overflow-hidden z-50`}
+          >
+            {/* User Identity Header */}
+            {session && (
+              <div className="px-4 py-2.5 border-b border-brand-100 bg-brand-50">
+                <p className="text-sm font-bold text-brand-900 truncate">{session.user.fullName}</p>
+                <p className="text-xs text-brand-500 truncate">{session.user.email}</p>
+              </div>
+            )}
+
+            <div className="py-1">
+              <button
+                onClick={openProfile}
+                className="flex items-center gap-3 w-full px-4 py-2 text-sm text-brand-700 hover:bg-brand-50 hover:text-brand-900 transition-colors cursor-pointer"
+              >
+                <User className="w-4 h-4 text-primary-600 shrink-0" />
+                <span>View profile</span>
+              </button>
+
+              <div className="border-t border-brand-100 my-1" />
+
+              <button
+                onClick={handleLogout}
+                className="flex items-center gap-3 w-full px-4 py-2 text-sm text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4 text-red-500 shrink-0" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
