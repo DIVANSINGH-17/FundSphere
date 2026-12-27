@@ -1,0 +1,693 @@
+import React, { useId, useRef, useState } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import {
+  X,
+  Building2,
+  Target,
+  MapPin,
+  Wallet,
+  Check,
+  Plus,
+  Loader2,
+  AlertCircle,
+  Sparkles,
+} from 'lucide-react';
+import type { ResearcherResponse, ResearcherRequest } from '../../services/researcherService';
+import { enrichFromOrcid } from '../../services/researcherService';
+import { toast } from 'react-hot-toast';
+import { useDialog } from '../../hooks/useDialog';
+import { parseLakhInput, rupeesToLakhInput } from '../awards/awardMeta';
+import {
+  EDUCATION_LEVEL_OPTIONS,
+  GRANT_TYPE_OPTIONS,
+  INSTITUTION_TYPE_OPTIONS,
+  POSITION_OPTIONS,
+  RESEARCH_FIELD_OPTIONS,
+  USER_TYPE_OPTIONS,
+} from '../../utils/profileOptions';
+
+interface ResearcherEditModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  researcher: ResearcherResponse;
+  onSave: (updated: ResearcherRequest) => Promise<void>;
+}
+
+type TabType = 'organization' | 'research' | 'location' | 'funding';
+
+export default function ResearcherEditModal({
+  isOpen,
+  onClose,
+  researcher,
+  onSave,
+}: ResearcherEditModalProps) {
+  const [activeTab, setActiveTab] = useState<TabType>('organization');
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const fid = useId();
+  useDialog(dialogRef, onClose, isOpen);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [keywordInput, setKeywordInput] = useState('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Form state initialized from researcher props
+  const [formData, setFormData] = useState<ResearcherRequest>({
+    userType: researcher.userType || 'RESEARCHER',
+    institutionName: researcher.institutionName || '',
+    department: researcher.department || '',
+    position: researcher.position || 'PROFESSOR',
+    institutionType: researcher.institutionType || 'UNIVERSITY',
+    primaryField: researcher.primaryField || 'ARTIFICIAL_INTELLIGENCE',
+    additionalFields: researcher.additionalFields || [],
+    keywords: researcher.keywords || [],
+    researchSummary: researcher.researchSummary || '',
+    orcidId: researcher.orcidId || '',
+    country: researcher.country || '',
+    state: researcher.state || '',
+    city: researcher.city || '',
+    citizenship: researcher.citizenship || researcher.country || '',
+    minFundingAmount: researcher.minFundingAmount ?? null,
+    maxFundingAmount: researcher.maxFundingAmount ?? null,
+    preferredGrantType: researcher.preferredGrantType || 'RESEARCH_GRANT',
+    // Unknown stays unknown: a guessed level or PhD flag would change which calls match.
+    yearsOfExperience: researcher.yearsOfExperience ?? null,
+    educationLevel: researcher.educationLevel || null,
+    hasCompletedPhd: researcher.hasCompletedPhd
+      ?? (researcher.educationLevel ? researcher.educationLevel === 'PHD' || researcher.educationLevel === 'POSTDOC' : null),
+    previousGrantsReceived: researcher.previousGrantsReceived ?? false,
+    // FundSphere sends no emails yet, so these aren't offered; kept as stored.
+    emailNotifications: researcher.emailNotifications ?? false,
+    deadlineReminders: researcher.deadlineReminders ?? false,
+    weeklyGrantRecommendations: researcher.weeklyGrantRecommendations ?? false,
+  });
+  // Budgets are typed in lakh, like every other amount in FundSphere. Blank means no preference.
+  const [minLakh, setMinLakh] = useState(rupeesToLakhInput(researcher.minFundingAmount));
+  const [maxLakh, setMaxLakh] = useState(rupeesToLakhInput(researcher.maxFundingAmount));
+
+  if (!isOpen) return null;
+
+  const handleFieldChange = <K extends keyof ResearcherRequest>(field: K, value: ResearcherRequest[K]) => {
+    setFormData((prev) => ({ ...prev, [field]: value }));
+    setErrorMessage(null);
+  };
+
+  const handleAddKeyword = () => {
+    const trimmed = keywordInput.trim().replace(/^,+|,+$/g, '');
+    if (!trimmed) return;
+
+    const newKeywords = trimmed
+      .split(',')
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0 && !formData.keywords.includes(k));
+
+    if (newKeywords.length > 0) {
+      setFormData((prev) => ({
+        ...prev,
+        keywords: [...prev.keywords, ...newKeywords],
+      }));
+    }
+    setKeywordInput('');
+  };
+
+  const handleRemoveKeyword = (indexToRemove: number) => {
+    setFormData((prev) => ({
+      ...prev,
+      keywords: prev.keywords.filter((_, idx) => idx !== indexToRemove),
+    }));
+  };
+
+  const handleOrcidEnrich = async () => {
+    if (!formData.orcidId.trim()) {
+      toast.error('Please enter an ORCID iD first (e.g., 0000-0002-1825-0097)');
+      return;
+    }
+    setIsEnriching(true);
+    try {
+      const enrichment = await enrichFromOrcid(formData.orcidId.trim());
+      if (enrichment.found) {
+        toast.success(enrichment.message || 'ORCID details imported!');
+        if (enrichment.researchSummary && !formData.researchSummary.trim()) {
+          handleFieldChange('researchSummary', enrichment.researchSummary);
+        }
+        if (enrichment.keywords && enrichment.keywords.length > 0) {
+          const uniqueKeywords = Array.from(new Set([...formData.keywords, ...enrichment.keywords]));
+          handleFieldChange('keywords', uniqueKeywords);
+        }
+      } else {
+        toast.error(enrichment.message || 'No public ORCID record found');
+      }
+    } catch {
+      toast.error('Failed to lookup ORCID');
+    } finally {
+      setIsEnriching(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const min = parseLakhInput(minLakh);
+    const max = parseLakhInput(maxLakh);
+    if (min === 'invalid' || max === 'invalid') {
+      setErrorMessage('Type budgets as a number of lakh, for example 12.5.');
+      setActiveTab('funding');
+      return;
+    }
+    if (min !== null && max !== null && min > max) {
+      setErrorMessage('The smallest amount is more than the largest.');
+      setActiveTab('funding');
+      return;
+    }
+
+    setIsSaving(true);
+    setErrorMessage(null);
+
+    try {
+      await onSave({ ...formData, minFundingAmount: min, maxFundingAmount: max });
+      onClose();
+    } catch (err) {
+      setErrorMessage(err instanceof Error && err.message ? err.message : 'Failed to update researcher profile.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const tabs = [
+    { id: 'organization' as TabType, label: 'Organization', icon: Building2 },
+    { id: 'research' as TabType, label: 'Research focus', icon: Target },
+    { id: 'location' as TabType, label: 'Location', icon: MapPin },
+    { id: 'funding' as TabType, label: 'Funding & background', icon: Wallet },
+  ];
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-brand-950/60 overflow-y-auto">
+      <motion.div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        initial={{ opacity: 0, scale: 0.96, y: 10 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.96, y: 10 }}
+        className="relative w-full max-w-3xl bg-white rounded-2xl border border-brand-200 shadow-2xl overflow-hidden my-6 max-h-[90vh] flex flex-col"
+      >
+        {/* Modal Header */}
+        <div className="relative px-6 py-5 border-b border-brand-100 bg-white flex items-center justify-between shrink-0">
+          <div>
+            <h2 id={titleId} className="text-xl font-bold text-brand-900 tracking-tight flex items-center gap-2">
+              Edit researcher profile
+            </h2>
+            <p className="text-xs text-brand-500 mt-0.5">
+              Keep your profile current: AI Match uses it to find and rank calls
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="p-2 rounded-lg text-brand-500 hover:text-brand-700 hover:bg-brand-100 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Tab Navigation */}
+        <div className="flex border-b border-brand-100 px-6 bg-brand-50 overflow-x-auto no-scrollbar shrink-0 gap-1 pt-2">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold rounded-t-lg transition-all whitespace-nowrap border-b-2 ${
+                  isActive
+                    ? 'border-primary-600 text-primary-700 bg-white shadow-sm'
+                    : 'border-transparent text-brand-500 hover:text-brand-800 hover:bg-brand-100'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-primary-600' : 'text-brand-500'}`} />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Error message banner */}
+        {errorMessage && (
+          <div className="mx-6 mt-4 p-3.5 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-700 shrink-0">
+            <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+            <div className="flex-1">{errorMessage}</div>
+          </div>
+        )}
+
+        {/* Modal Body / Scrollable Form */}
+        <form onSubmit={handleSubmit} className="p-6 overflow-y-auto flex-1 space-y-5">
+          <AnimatePresence mode="wait">
+            {activeTab === 'organization' && (
+              <motion.div
+                key="org"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor={`${fid}-user-type`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      User type *
+                    </label>
+                    <select
+                      id={`${fid}-user-type`}
+                      value={formData.userType}
+                      onChange={(e) => handleFieldChange('userType', e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                      required
+                    >
+                      {USER_TYPE_OPTIONS.map((t) => (
+                        <option key={t.value} value={t.value}>{t.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-position`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Position or role *
+                    </label>
+                    <select
+                      id={`${fid}-position`}
+                      value={formData.position || 'PROFESSOR'}
+                      onChange={(e) => handleFieldChange('position', e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                    >
+                      {POSITION_OPTIONS.map((p) => (
+                        <option key={p.value} value={p.value}>{p.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor={`${fid}-institution`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Institution or university name *
+                    </label>
+                    <input
+                      id={`${fid}-institution`}
+                      type="text"
+                      value={formData.institutionName}
+                      onChange={(e) => handleFieldChange('institutionName', e.target.value)}
+                      placeholder="e.g. Indian Institute of Science (IISc)"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-department`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Department or school
+                    </label>
+                    <input
+                      id={`${fid}-department`}
+                      type="text"
+                      value={formData.department}
+                      onChange={(e) => handleFieldChange('department', e.target.value)}
+                      placeholder="e.g. Department of Computer Science & Automation"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor={`${fid}-institution-type`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Institution type
+                    </label>
+                    <select
+                      id={`${fid}-institution-type`}
+                      value={formData.institutionType || 'UNIVERSITY'}
+                      onChange={(e) => handleFieldChange('institutionType', e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                    >
+                      {INSTITUTION_TYPE_OPTIONS.map((it) => (
+                        <option key={it.value} value={it.value}>{it.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-education`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Education level
+                    </label>
+                    <select
+                      id={`${fid}-education`}
+                      value={formData.educationLevel ?? ''}
+                      onChange={(e) => handleFieldChange('educationLevel', e.target.value || null)}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                    >
+                      <option value="">Not specified</option>
+                      {EDUCATION_LEVEL_OPTIONS.map((el) => (
+                        <option key={el.value} value={el.value}>{el.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'research' && (
+              <motion.div
+                key="research"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div>
+                  <label htmlFor={`${fid}-field`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                    Primary research field *
+                  </label>
+                  <select
+                    id={`${fid}-field`}
+                    value={formData.primaryField}
+                    onChange={(e) => handleFieldChange('primaryField', e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                    required
+                  >
+                    {RESEARCH_FIELD_OPTIONS.map((f) => (
+                      <option key={f.value} value={f.value}>{f.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor={`${fid}-orcid`} className="block text-sm font-medium text-brand-700">
+                      ORCID iD (optional)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleOrcidEnrich}
+                      disabled={isEnriching || !formData.orcidId.trim()}
+                      className="inline-flex items-center gap-1.5 text-xs text-primary-600 hover:text-primary-700 font-semibold disabled:opacity-50"
+                    >
+                      {isEnriching ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                      Sync from ORCID
+                    </button>
+                  </div>
+                  <input
+                    id={`${fid}-orcid`}
+                    type="text"
+                    value={formData.orcidId}
+                    onChange={(e) => handleFieldChange('orcidId', e.target.value)}
+                    placeholder="e.g. 0000-0002-1825-0097"
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor={`${fid}-summary`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                    Research summary
+                  </label>
+                  <textarea
+                    id={`${fid}-summary`}
+                    rows={3}
+                    value={formData.researchSummary}
+                    onChange={(e) => handleFieldChange('researchSummary', e.target.value)}
+                    placeholder="Describe your active research topics, methodologies, and target grant outcomes..."
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 resize-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor={`${fid}-keyword`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                    Research keywords
+                  </label>
+                  <div className="flex gap-2 mb-2.5">
+                    <input
+                      id={`${fid}-keyword`}
+                      type="text"
+                      value={keywordInput}
+                      onChange={(e) => setKeywordInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddKeyword();
+                        }
+                      }}
+                      placeholder="Type keyword and press Enter or click Add"
+                      className="flex-1 px-3.5 py-2 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddKeyword}
+                      className="px-4 py-2 bg-brand-100 hover:bg-brand-200 text-brand-800 text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5 min-h-[36px] p-2.5 bg-brand-50 rounded-lg border border-brand-100">
+                    {formData.keywords.length > 0 ? (
+                      formData.keywords.map((kw, idx) => (
+                        <span
+                          key={`${kw}-${idx}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-white border border-primary-200 text-primary-800 shadow-sm"
+                        >
+                          {kw}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveKeyword(idx)}
+                            aria-label={`Remove ${kw}`}
+                            className="text-brand-500 hover:text-red-500 transition-colors"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-xs text-brand-500 italic">No keywords added yet.</span>
+                    )}
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'location' && (
+              <motion.div
+                key="location"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor={`${fid}-country`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Country *
+                    </label>
+                    <input
+                      id={`${fid}-country`}
+                      type="text"
+                      value={formData.country}
+                      onChange={(e) => handleFieldChange('country', e.target.value)}
+                      placeholder="e.g. India"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-citizenship`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Citizenship or nationality
+                    </label>
+                    <input
+                      id={`${fid}-citizenship`}
+                      type="text"
+                      value={formData.citizenship}
+                      onChange={(e) => handleFieldChange('citizenship', e.target.value)}
+                      placeholder="e.g. Indian"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor={`${fid}-state`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      State or province
+                    </label>
+                    <input
+                      id={`${fid}-state`}
+                      type="text"
+                      value={formData.state}
+                      onChange={(e) => handleFieldChange('state', e.target.value)}
+                      placeholder="e.g. Karnataka"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-city`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      City
+                    </label>
+                    <input
+                      id={`${fid}-city`}
+                      type="text"
+                      value={formData.city}
+                      onChange={(e) => handleFieldChange('city', e.target.value)}
+                      placeholder="e.g. Bengaluru"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {activeTab === 'funding' && (
+              <motion.div
+                key="funding"
+                initial={{ opacity: 0, x: -10 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 10 }}
+                className="space-y-4"
+              >
+                <div>
+                  <label htmlFor={`${fid}-grant-type`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                    Preferred grant type
+                  </label>
+                  <select
+                    id={`${fid}-grant-type`}
+                    value={formData.preferredGrantType}
+                    onChange={(e) => handleFieldChange('preferredGrantType', e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                  >
+                    {GRANT_TYPE_OPTIONS.map((gt) => (
+                      <option key={gt.value} value={gt.value}>{gt.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <p className="text-sm font-medium text-brand-700">Budget you're looking for</p>
+                  <p className="text-xs text-brand-500 mt-0.5 mb-2">In lakh: type 12.5 for ₹12.5 lakh. Leave both blank if any amount is fine.</p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <LakhInput id={`${fid}-min`} label="Smallest amount" value={minLakh} onChange={setMinLakh} placeholder="e.g. 5" />
+                    <LakhInput id={`${fid}-max`} label="Largest amount" value={maxLakh} onChange={setMaxLakh} placeholder="e.g. 50" />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                  <div>
+                    <label htmlFor={`${fid}-years`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Years of research experience
+                    </label>
+                    <input
+                      id={`${fid}-years`}
+                      type="number"
+                      min={0}
+                      max={50}
+                      value={formData.yearsOfExperience ?? ''}
+                      onChange={(e) => handleFieldChange('yearsOfExperience', e.target.value === '' ? null : Number(e.target.value))}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${fid}-phd`} className="block text-sm font-medium text-brand-700 mb-1.5">
+                      Completed a PhD?
+                    </label>
+                    <select
+                      id={`${fid}-phd`}
+                      value={formData.hasCompletedPhd === null ? '' : formData.hasCompletedPhd ? 'yes' : 'no'}
+                      onChange={(e) => handleFieldChange('hasCompletedPhd', e.target.value === '' ? null : e.target.value === 'yes')}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500 bg-white"
+                    >
+                      <option value="">Not specified</option>
+                      <option value="yes">Yes</option>
+                      <option value="no">No</option>
+                    </select>
+                    <p className="text-xs text-brand-500 mt-1">Calls that need a completed PhD are hidden while this says No.</p>
+                  </div>
+
+                  <div className="flex items-center md:col-span-2">
+                    <label className="flex items-center gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formData.previousGrantsReceived}
+                        onChange={(e) => handleFieldChange('previousGrantsReceived', e.target.checked)}
+                        className="w-4 h-4 text-primary-600 rounded border-brand-300 focus:ring-primary-500"
+                      />
+                      <span className="text-sm font-medium text-brand-800">
+                        Previously received competitive grants
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+          </AnimatePresence>
+
+          {/* Modal Footer */}
+          <div className="pt-4 border-t border-brand-100 flex items-center justify-end gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isSaving}
+              className="px-4 py-2.5 rounded-lg border border-brand-200 text-brand-700 text-sm font-medium hover:bg-brand-50 transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-primary-600 text-white text-sm font-semibold hover:bg-primary-700 shadow-xs transition-all disabled:opacity-50"
+            >
+              {isSaving ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Saving changes…
+                </>
+              ) : (
+                <>
+                  <Check className="w-4 h-4" />
+                  Save changes
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+      </motion.div>
+    </div>
+  );
+}
+
+function LakhInput({ id, label, value, onChange, placeholder }: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-medium text-brand-700 mb-1.5">{label}</label>
+      <div className="relative">
+        <input
+          id={id}
+          type="text"
+          inputMode="decimal"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className="w-full pl-3.5 pr-14 py-2.5 rounded-lg border border-brand-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
+        />
+        <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs text-brand-500 pointer-events-none">lakh</span>
+      </div>
+    </div>
+  );
+}
